@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-SCRIPT="${1:-$(cd "$(dirname "$0")/.." && pwd)/aws eks k8s/v1.36 eks v1.13 karpenter/01eks_build/auto_build_nodepool.sh}"
+SCRIPT="${1:-$(cd "$(dirname "$0")/../.." && pwd)/cloud-k8s/aws-eks/lifecycle/v1.36 eks v1.13 karpenter/01eks_build/auto_build_nodepool.sh}"
 fail() { echo "FAIL: $*" >&2; exit 1; }
 
 tmp=$(mktemp -d)
@@ -99,9 +99,86 @@ main_order_log="$env_context_dir/main-order.log"
   resolve_target_eks_environment() { printf '%s\n' resolve-environment >>"$main_order_log"; }
   confirm_target_eks_environment() { printf '%s\n' confirm-environment >>"$main_order_log"; return 2; }
   check_eks_karpenter_status() { fail 'rejected environment must never reach operation execution'; }
-  main
-) || fail 'user environment rejection must be a clean cancellation'
+  main_rc=0
+  main || main_rc=$?
+  [[ $main_rc -eq 10 ]] || fail "user environment rejection must return dedicated cancellation rc=10, got rc=${main_rc}"
+) || fail 'user environment rejection must be a distinct clean cancellation'
 [[ "$(tr '\n' ' ' <"$main_order_log")" == 'check-user connection resolve-environment confirm-environment ' ]] || fail 'environment confirmation must precede every operation branch'
+
+# The standalone builder owns only target confirmation, NodePool creation and
+# minimal object readiness.  Full scheduling/network/storage checks belong to
+# k8sAvailCheck.sh after the child returns successfully.
+creation_only_log="$env_context_dir/creation-only-main.log"
+(
+  source "$source_copy"
+  checkUser() { printf '%s\n' check-user >>"$creation_only_log"; }
+  test_k8s_connection() { printf '%s\n' connection >>"$creation_only_log"; }
+  resolve_target_eks_environment() { printf '%s\n' resolve-environment >>"$creation_only_log"; }
+  confirm_target_eks_environment() { printf '%s\n' confirm-environment >>"$creation_only_log"; return 0; }
+  check_eks_karpenter_status() { printf '%s\n' karpenter-preflight >>"$creation_only_log"; }
+  build_nodepool_for_business() {
+    printf '%s\n' build-nodepools >>"$creation_only_log"
+    NODEPOOL_NAMES=(od-4c32g spot-8c16g)
+  }
+  wait_nodepools_ready() {
+    printf 'wait-ready:%s\n' "$*" >>"$creation_only_log"
+  }
+  test_all_nodepools() { fail 'creation-only main must not run duplicate Pod/network availability checks'; }
+  taints_all_spot_nodepool() { fail 'creation-only main must not expose the old taint mutation branch'; }
+  read() { fail 'creation-only main must not display a second operation menu'; }
+  main
+) || fail 'main must complete the creation-only handoff flow'
+[[ "$(tr '\n' ' ' <"$creation_only_log")" == 'check-user connection resolve-environment confirm-environment karpenter-preflight build-nodepools wait-ready:od-4c32g spot-8c16g ' ]] ||
+  fail 'main must validate only the NodePools created in this invocation, in the expected order'
+
+# Minimal readiness follows each requested NodePool's actual nodeClassRef.  It
+# must not inspect an unrelated legacy pool and must not assume the class name
+# equals the NodePool name.
+ready_query_log="$env_context_dir/ready-query.log"
+(
+  source "$source_copy"
+  NODEPOOL_READY_TIMEOUT=5
+  sleep() { :; }
+  kubectl() {
+    printf '%s\n' "$*" >>"$ready_query_log"
+    case "$*" in
+    'get nodepool new-pool -o jsonpath={.status.conditions[?(@.type=="Ready")].status}') printf '%s' True ;;
+    'get nodepool new-pool -o jsonpath={.spec.template.spec.nodeClassRef.name}') printf '%s' shared-class ;;
+    'get ec2nodeclass shared-class -o jsonpath={.status.conditions[?(@.type=="Ready")].status}') printf '%s' True ;;
+    'get karpenter') printf '%s\n' 'NAME READY' 'new-pool True' ;;
+    *) return 1 ;;
+    esac
+  }
+  wait_nodepools_ready new-pool
+) || fail 'a requested NodePool and its referenced EC2NodeClass Ready=True must pass'
+grep -Fq 'get ec2nodeclass shared-class' "$ready_query_log" || fail 'readiness must verify the referenced EC2NodeClass'
+! grep -q 'legacy-pool' "$ready_query_log" || fail 'readiness must not inspect unrelated existing NodePools'
+
+# A failed readiness check is a normal function failure, not process
+# termination; main/parent callers need its return code to report precisely.
+ready_return_marker="$env_context_dir/ready-returned"
+(
+  source "$source_copy"
+  NODEPOOL_READY_TIMEOUT=1
+  sleep() { :; }
+  kubectl() {
+    case "$*" in
+    'get nodepool broken-pool -o jsonpath={.status.conditions[?(@.type=="Ready")].status}') printf '%s' False ;;
+    'get nodepool broken-pool -o jsonpath={.spec.template.spec.nodeClassRef.name}') printf '%s' broken-class ;;
+    'get ec2nodeclass broken-class -o jsonpath={.status.conditions[?(@.type=="Ready")].status}') printf '%s' False ;;
+    'get nodepool broken-pool -o jsonpath={.status.conditions[?(@.type=="Ready")].reason}') printf '%s' NotReady ;;
+    'get nodepool broken-pool -o jsonpath={.status.conditions[?(@.type=="Ready")].message}') printf '%s' waiting ;;
+    'get ec2nodeclass broken-class -o json') printf '%s' '{"status":{"conditions":[{"type":"Ready","status":"False","reason":"Waiting"}]}}' ;;
+    'get karpenter') return 0 ;;
+    *) return 1 ;;
+    esac
+  }
+  if wait_nodepools_ready broken-pool; then
+    fail 'a non-ready NodePool must fail readiness validation'
+  fi
+  : >"$ready_return_marker"
+) >/dev/null 2>&1 || true
+[[ -f "$ready_return_marker" ]] || fail 'readiness failure must return to its caller instead of exiting the process'
 
 run_create() {
   local nodepool_state="$1" names="$2" sizes="$3" billing="$4"
@@ -266,13 +343,32 @@ grep -q 'legacy-b' <<<"$multi_output" || fail 'valid second selection must choos
 run_create zero od-4c32g 4c32g od || fail 'explicit business NodePool creation must succeed without a base NodePool'
 [[ ! -e "$tmp/zero"*/configs/nodepool-base-nodepool.yaml ]] || fail 'zero-NodePool flow must not render base-nodepool'
 ! grep -q 'base-nodepool' "$tmp/zero"*/apply.log 2>/dev/null || fail 'zero-NodePool flow must not apply base-nodepool'
-grep -q 'cpu: 3200' "$tmp/zero"*/configs/nodepool-od-4c32g.yaml || fail 'business template must set limits.cpu to 3200'
+grep -q '^    cpu: "6400"$' "$tmp/zero"*/configs/nodepool-od-4c32g.yaml || fail 'business template must set limits.cpu to 6400'
 
 # Multiple explicit business pools retain the same CPU limit.
 run_create zero 'od-4c32g spot-8c16g' '4c32g 8c16g' 'od spot' || fail 'multiple business NodePools must succeed'
+grep -q '^  weight: 10$' "$RUN_WORK/configs/nodepool-od-4c32g.yaml" || fail 'on-demand NodePool must render spec.weight=10'
+grep -q '^  weight: 100$' "$RUN_WORK/configs/nodepool-spot-8c16g.yaml" || fail 'spot NodePool must render the higher spec.weight=100'
+[[ "$(grep -c '^  weight:' "$RUN_WORK/configs/nodepool-od-4c32g.yaml")" -eq 1 ]] || fail 'on-demand NodePool must render exactly one top-level weight'
+[[ "$(grep -c '^  weight:' "$RUN_WORK/configs/nodepool-spot-8c16g.yaml")" -eq 1 ]] || fail 'spot NodePool must render exactly one top-level weight'
 for config in "$tmp/zero"*/configs/nodepool-*.yaml; do
-  grep -q 'cpu: 3200' "$config" || fail "business template missing cpu 3200: $config"
+  grep -q '^    cpu: "6400"$' "$config" || fail "business template missing cpu 6400: $config"
 done
+
+# Only OD pools meeting both 16c and 64GiB thresholds receive the large taint.
+run_create zero 'od-8c32g od-8c64g od-16c64g od-32c128g od-64c256g spot-32c128g' \
+  '8c32g 8c64g 16c64g 32c128g 64c256g 32c128g' \
+  'od od od od od spot' || fail 'mixed-size NodePool rendering must succeed'
+for size in 16c64g 32c128g 64c256g; do
+  config="$RUN_WORK/configs/nodepool-od-${size}.yaml"
+  grep -A3 '^      taints:$' "$config" | grep -Fq 'key: node.k8s.te/spec-tier' || fail "large OD pool missing spec-tier taint: $size"
+  grep -A3 '^      taints:$' "$config" | grep -Fq 'value: "large"' || fail "large OD pool missing large taint value: $size"
+  grep -A3 '^      taints:$' "$config" | grep -Fq 'effect: NoSchedule' || fail "large OD pool missing NoSchedule effect: $size"
+done
+! grep -q '^      taints:$' "$RUN_WORK/configs/nodepool-od-8c32g.yaml" || fail 'small OD pool must remain untainted'
+! grep -q '^      taints:$' "$RUN_WORK/configs/nodepool-od-8c64g.yaml" || fail '8c64g OD pool must remain untainted'
+grep -A3 '^      taints:$' "$RUN_WORK/configs/nodepool-spot-32c128g.yaml" | grep -Fq 'key: node.k8s.te/billing-mode' || fail 'Spot must retain its existing billing-mode taint'
+! grep -Fq 'node.k8s.te/spec-tier' "$RUN_WORK/configs/nodepool-spot-32c128g.yaml" || fail 'Spot must not inherit OD-only taint'
 
 # Empty desired state is invalid and must not mutate the cluster.
 if run_create zero '' '' ''; then
@@ -314,56 +410,18 @@ cluster_lookup_log="$tmp/cluster-lookup.log"
 )
 [[ ! -s "$cluster_lookup_log" ]] || fail 'missing kubeconfig cluster name must not call aws eks list-clusters'
 
-# Test resources must be isolated and failures must propagate to the caller.
-grep -q 'nodepool-test-run: \${RUN_ID}' "$SCRIPT" || fail 'test deployment must carry a per-run label'
-grep -q 'local TEST_SELECTOR=' "$SCRIPT" || fail 'test pod lookup must use the per-run selector'
-grep -q 'status.conditions\[?(@.type=="Ready")\].status' "$SCRIPT" || fail 'test must require Pod Ready rather than Running'
-grep -q 'kubectl exec "\$POD_NAME"' "$SCRIPT" || fail 'pod-to-host check must be non-interactive'
-! grep -q 'xargs kubectl patch deploy' "$SCRIPT" || fail 'cleanup must not bulk-patch nginx-test deployments'
-grep -q 'return 1' "$SCRIPT" || fail 'test failures must return nonzero'
+# The builder must not retain an independent Pod/network/taint test suite.
+# Those behaviors are owned by k8sAvailCheck.sh, which resumes after rc=0.
+! grep -q '^test_nodepool()' "$SCRIPT" || fail 'builder must not duplicate Pod scheduling checks'
+! grep -q '^test_all_nodepools()' "$SCRIPT" || fail 'builder must not duplicate the parent availability suite'
+! grep -q '^test_pod_to_executor()' "$SCRIPT" || fail 'builder must not duplicate network connectivity checks'
+! grep -q '^collect_nodepool_runtime_evidence()' "$SCRIPT" || fail 'builder must not maintain a second runtime evidence collector'
+! grep -q '^taints_all_spot_nodepool()' "$SCRIPT" || fail 'builder must not expose unrelated workload/taint mutation flows'
+! grep -q 'kind: Deployment' "$SCRIPT" || fail 'builder must not create availability-test Deployments'
+! grep -q 'kubectl exec' "$SCRIPT" || fail 'builder must not run Pod-level connectivity tests'
 ! grep -q 'node.k8s.te/managed-by' "$SCRIPT" || fail 'NodePool template must not add ownership labels'
 ! grep -q 'node.k8s.te/config-hash' "$SCRIPT" || fail 'NodePool template must not add configuration hash labels'
-
-# Runtime evidence is an audit-only side effect: successful reads are persisted, but collection failures never fail availability.
-evidence_work="$tmp/runtime-evidence"
-mkdir -p "$evidence_work"
-(
-  cd "$evidence_work"
-  source "$source_copy"
-  NODEPOOL_EVIDENCE_DIR="$evidence_work/evidence"
-  AWS_DEFAULT_REGION=us-east-1
-  kubectl() {
-    case "$*" in
-    'get nodepool spot-4c32g --request-timeout=10s -o json') printf '%s' '{"metadata":{"name":"spot-4c32g"}}' ;;
-    'get ec2nodeclass spot-4c32g --request-timeout=10s -o json') printf '%s' '{"metadata":{"name":"spot-4c32g"}}' ;;
-    'get nodeclaims -l karpenter.sh/nodepool=spot-4c32g --request-timeout=10s -o json') printf '%s' '{"items":[{"metadata":{"name":"spot-claim","labels":{"node.kubernetes.io/instance-type":"r8a.xlarge","karpenter.sh/capacity-type":"spot","topology.kubernetes.io/zone":"us-east-1d"}},"status":{"providerID":"aws:///us-east-1d/i-0123456789abcdef0","conditions":[{"type":"Ready","status":"True"}]}}]}' ;;
-    'get nodes -l karpenter.sh/nodepool=spot-4c32g --request-timeout=10s -o json') printf '%s' '{"items":[{"metadata":{"name":"ip-10-0-0-1","labels":{"node.kubernetes.io/instance-type":"r8a.xlarge","karpenter.sh/capacity-type":"spot","topology.kubernetes.io/zone":"us-east-1d"}},"spec":{"providerID":"aws:///us-east-1d/i-0123456789abcdef0"}}]}' ;;
-    *) return 1 ;;
-    esac
-  }
-  aws() {
-    [[ "$*" == *'ec2 describe-instances'* ]] || return 1
-    printf '%s' '{"Reservations":[{"Instances":[{"InstanceId":"i-0123456789abcdef0","SubnetId":"subnet-123","VpcId":"vpc-123","PrivateIpAddress":"10.0.0.1","PublicIpAddress":"1.2.3.4","InstanceLifecycle":"spot","Placement":{"AvailabilityZone":"us-east-1d"}}]}]}'
-  }
-  collect_nodepool_runtime_evidence spot-4c32g run-1
-) || fail 'successful runtime evidence collection must remain non-blocking'
-summary_file="$evidence_work/evidence/run-1/spot-4c32g/evidence-summary.txt"
-[[ -s "$summary_file" ]] || fail 'runtime evidence summary must be persisted'
-grep -q 'i-0123456789abcdef0' "$summary_file" || fail 'runtime evidence summary must include the EC2 instance ID'
-grep -q 'subnet-123' "$summary_file" || fail 'runtime evidence summary must include the EC2 subnet'
-
-(
-  cd "$evidence_work"
-  source "$source_copy"
-  NODEPOOL_EVIDENCE_DIR="$evidence_work/failing-evidence"
-  kubectl() { return 1; }
-  aws() { return 1; }
-  collect_nodepool_runtime_evidence spot-4c32g run-failed
-) || fail 'runtime evidence read failures must not fail NodePool availability'
-
-# The Deployment selector must match labels nested under the Pod template metadata.
-grep -q '^        app: nginx-test$' "$SCRIPT" || fail 'Pod template app label must be nested under metadata.labels'
-grep -q '^        nodepool-test-run: \${RUN_ID}$' "$SCRIPT" || fail 'Pod template run-id label must be nested under metadata.labels'
+grep -q '完整调度、网络、节点契约与存储检查由k8sAvailCheck.sh继续执行' "$SCRIPT" || fail 'standalone success must explain the full-check handoff'
 
 # NodePool discovery has one fail-closed JSON boundary: only a valid empty items array means zero NodePools.
 load_json_work="$tmp/load-nodepools"
